@@ -350,7 +350,7 @@ fn post_key(code: u16, down: bool) -> Result<()> {
 }
 
 fn post_scroll(lines: i32) -> Result<()> {
-    let event = CGEvent::new_scroll_event(event_source()?, ScrollEventUnit::Line, 1, lines, 0, 0)
+    let event = CGEvent::new_scroll_event(event_source()?, ScrollEventUnit::LINE, 1, lines, 0, 0)
         .map_err(|_| anyhow!("scroll event"))?;
     event.post(CGEventTapLocation::HID);
     Ok(())

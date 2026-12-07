@@ -44,7 +44,7 @@ windows = { version = "0.61", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-core-graphics = "0.23"
+core-graphics = { version = "0.23", features = ["highsierra"] }
 screencapturekit = "12"
 
 [profile.dev]
