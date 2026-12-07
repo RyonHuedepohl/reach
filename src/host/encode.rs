@@ -1,0 +1,159 @@
+//! JPEG frames. Every frame is a keyframe so a later codec can reuse
+//! [`crate::proto::VideoFrame`] without a new message type.
+
+use crate::proto::MAX_LONG_SIDE;
+use anyhow::{bail, Context, Result};
+
+pub const JPEG_QUALITY: u8 = 75;
+
+pub fn fit_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let max_w = max_w.clamp(1, MAX_LONG_SIDE);
+    let max_h = max_h.clamp(1, MAX_LONG_SIDE);
+    let src_w = src_w.max(1);
+    let src_h = src_h.max(1);
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h);
+    }
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+    (w, h)
+}
+
+pub fn scale_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Result<Vec<u8>> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        bail!("empty image");
+    }
+    let need = sw as usize * sh as usize * 4;
+    if src.len() < need {
+        bail!("pixel buffer is shorter than {sw}x{sh}");
+    }
+    if sw == dw && sh == dh {
+        return Ok(src[..need].to_vec());
+    }
+    if sw.is_multiple_of(dw) && sh.is_multiple_of(dh) {
+        let fx = sw / dw;
+        let fy = sh / dh;
+        if (1..=8).contains(&fx) && (1..=8).contains(&fy) {
+            return Ok(box_downscale(src, sw, sh, dw, dh, fx, fy));
+        }
+    }
+    Ok(nearest(src, sw, sh, dw, dh))
+}
+
+fn box_downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, fx: u32, fy: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; dw as usize * dh as usize * 4];
+    let area = (fx * fy) as u32;
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut sum = [0u32; 4];
+            let y0 = y * fy;
+            let x0 = x * fx;
+            for oy in 0..fy {
+                let row = (y0 + oy) * sw;
+                for ox in 0..fx {
+                    let si = ((row + x0 + ox) * 4) as usize;
+                    for channel in 0..4 {
+                        sum[channel] += src[si + channel] as u32;
+                    }
+                }
+            }
+            let di = ((y * dw + x) * 4) as usize;
+            for channel in 0..4 {
+                dst[di + channel] = (sum[channel] / area) as u8;
+            }
+        }
+    }
+    let _ = sh;
+    dst
+}
+
+fn nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; dw as usize * dh as usize * 4];
+    for y in 0..dh {
+        let sy = (y as u64 * sh as u64 / dh as u64) as u32;
+        for x in 0..dw {
+            let sx = (x as u64 * sw as u64 / dw as u64) as u32;
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    dst
+}
+
+pub fn encode_jpeg(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        bail!("jpeg size {width}x{height} is outside the encoder range");
+    }
+    let need = width as usize * height as usize * 4;
+    if bgra.len() < need {
+        bail!("jpeg source is shorter than {width}x{height}");
+    }
+    let mut rgb = Vec::with_capacity((need / 4) * 3);
+    for pixel in bgra[..need].chunks_exact(4) {
+        rgb.push(pixel[2]);
+        rgb.push(pixel[1]);
+        rgb.push(pixel[0]);
+    }
+    let mut encoded = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut encoded, JPEG_QUALITY);
+    encoder
+        .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+        .context("jpeg encode")?;
+    Ok(encoded)
+}
+
+pub fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    let pixels = decoder.decode().context("jpeg decode")?;
+    let info = decoder.info().context("jpeg has no image info")?;
+    let width = info.width as u32;
+    let height = info.height as u32;
+    let rgba = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            let mut rgba = Vec::with_capacity(pixels.len() / 3 * 4);
+            for chunk in pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            rgba
+        }
+        jpeg_decoder::PixelFormat::L8 => pixels.iter().flat_map(|p| [*p, *p, *p, 255]).collect(),
+        other => bail!("unsupported jpeg pixel format {other:?}"),
+    };
+    Ok((width, height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_k_fits_inside_the_long_side_cap() {
+        assert_eq!(fit_size(3840, 2160, 1920, 1920), (1920, 1080));
+    }
+
+    #[test]
+    fn box_scale_averages_a_two_by_two_block() {
+        let src = vec![
+            0, 0, 0, 255, 0, 0, 0, 255, 200, 0, 0, 255, 0, 0, 0, 255,
+        ];
+        let dst = scale_bgra(&src, 2, 2, 1, 1).unwrap();
+        assert_eq!(dst[0], 50);
+        assert_eq!(dst[3], 255);
+    }
+
+    #[test]
+    fn jpeg_round_trip_keeps_dimensions() {
+        let mut bgra = vec![0u8; 16 * 16 * 4];
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[20, 40, 60, 255]);
+        }
+        let encoded = encode_jpeg(&bgra, 16, 16).unwrap();
+        let (w, h, rgba) = decode_jpeg(&encoded).unwrap();
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(rgba.len(), 16 * 16 * 4);
+        assert!((rgba[0] as i16 - 60).abs() < 8, "red {}", rgba[0]);
+        assert!((rgba[2] as i16 - 20).abs() < 8, "blue {}", rgba[2]);
+    }
+}
