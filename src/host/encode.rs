@@ -4,7 +4,7 @@
 use crate::proto::MAX_LONG_SIDE;
 use anyhow::{bail, Context, Result};
 
-pub const JPEG_QUALITY: u8 = 75;
+pub const JPEG_QUALITY: u8 = 93;
 
 pub fn fit_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let max_w = max_w.clamp(1, MAX_LONG_SIDE);
@@ -90,16 +90,18 @@ pub fn encode_jpeg(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     if bgra.len() < need {
         bail!("jpeg source is shorter than {width}x{height}");
     }
-    let mut rgb = Vec::with_capacity((need / 4) * 3);
-    for pixel in bgra[..need].chunks_exact(4) {
-        rgb.push(pixel[2]);
-        rgb.push(pixel[1]);
-        rgb.push(pixel[0]);
-    }
     let mut encoded = Vec::new();
-    let encoder = jpeg_encoder::Encoder::new(&mut encoded, JPEG_QUALITY);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, JPEG_QUALITY);
+    // 4:4:4 keeps text and UI edges sharp. The encoder's default below quality
+    // 90 is 4:2:0, which smears color even when the pixel size is native.
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
     encoder
-        .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(
+            &bgra[..need],
+            width as u16,
+            height as u16,
+            jpeg_encoder::ColorType::Bgra,
+        )
         .context("jpeg encode")?;
     Ok(encoded)
 }
@@ -130,7 +132,8 @@ mod tests {
 
     #[test]
     fn four_k_fits_inside_the_long_side_cap() {
-        assert_eq!(fit_size(3840, 2160, 1920, 1920), (1920, 1080));
+        assert_eq!(fit_size(3840, 2160, MAX_LONG_SIDE, MAX_LONG_SIDE), (2880, 1620));
+        assert_eq!(fit_size(1920, 1080, MAX_LONG_SIDE, MAX_LONG_SIDE), (1920, 1080));
     }
 
     #[test]

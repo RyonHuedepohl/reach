@@ -4,7 +4,7 @@ Reach is a peer remote desktop for your own Windows and Mac computers. Each inst
 
 Version 1 discovers peers on the local network with mDNS (`_reach._tcp`, default port 51900). The frames themselves do not contain addresses, so a later internet path only has to deliver the same encrypted byte stream.
 
-Video is JPEG, capped at 1920 pixels on the long side, about 30 frames per second, primary display only. The desktop message already names the codec, so a tighter codec can be added before any internet relay.
+Video is JPEG at high quality with full color detail, capped at 2880 pixels on the long side, about 30 frames per second, primary display only. The desktop message already names the codec, so a tighter codec can be added before any internet relay.
 
 ## Windows
 

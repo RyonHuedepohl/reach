@@ -12,7 +12,7 @@ pub const PROTO_VERSION: u16 = 1;
 pub const CODEC_JPEG: u16 = 1;
 pub const DEFAULT_PORT: u16 = 51900;
 pub const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
-pub const MAX_LONG_SIDE: u32 = 1920;
+pub const MAX_LONG_SIDE: u32 = 2880;
 pub const MAX_NAME_LEN: usize = 64;
 pub const SERVICE_TYPE: &str = "_reach._tcp.local.";
 
