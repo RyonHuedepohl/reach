@@ -29,6 +29,10 @@ pub struct MacCapture {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     info: DesktopInfo,
+    display_id: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    opened: bool,
 }
 
 impl MacCapture {
@@ -42,12 +46,35 @@ impl MacCapture {
             info: DesktopInfo {
                 screen_width: 1,
                 screen_height: 1,
+                pixel_width: 1,
+                pixel_height: 1,
                 encoded_width: 1,
                 encoded_height: 1,
                 origin_x: 0,
                 origin_y: 0,
             },
+            display_id: 0,
+            pixel_w: 1,
+            pixel_h: 1,
+            opened: false,
         }
+    }
+
+    fn start_worker(&mut self) {
+        let display_id = self.display_id;
+        let encoded_w = self.info.encoded_width;
+        let encoded_h = self.info.encoded_height;
+        let latest = Arc::clone(&self.latest);
+        let seq = Arc::clone(&self.seq);
+        self.stop.store(false, Ordering::SeqCst);
+        let stop = Arc::clone(&self.stop);
+        self.worker = Some(thread::spawn(move || {
+            if let Err(err) = capture_loop(display_id, encoded_w, encoded_h, latest, seq, stop.clone())
+            {
+                tracing::error!("screen capture stopped: {err:#}");
+                stop.store(true, Ordering::SeqCst);
+            }
+        }));
     }
 }
 
@@ -65,26 +92,40 @@ impl FrameSource for MacCapture {
         let pixel_w = display.width().max(1);
         let pixel_h = display.height().max(1);
         let (encoded_w, encoded_h) = fit_size(pixel_w, pixel_h, max_width, max_height);
+        self.display_id = display.display_id();
+        self.pixel_w = pixel_w;
+        self.pixel_h = pixel_h;
+        self.opened = true;
         self.info = DesktopInfo {
             screen_width: point_w,
             screen_height: point_h,
+            pixel_width: pixel_w,
+            pixel_height: pixel_h,
             encoded_width: encoded_w,
             encoded_height: encoded_h,
             origin_x: frame.origin.x.round() as i32,
             origin_y: frame.origin.y.round() as i32,
         };
-        let display_id = display.display_id();
-        let latest = Arc::clone(&self.latest);
-        let seq = Arc::clone(&self.seq);
-        let stop = Arc::clone(&self.stop);
-        self.worker = Some(thread::spawn(move || {
-            if let Err(err) = capture_loop(display_id, encoded_w, encoded_h, latest, seq, stop.clone())
-            {
-                tracing::error!("screen capture stopped: {err:#}");
-                stop.store(true, Ordering::SeqCst);
-            }
-        }));
+        self.close();
+        self.start_worker();
         Ok(self.info)
+    }
+
+    fn set_limit(&mut self, max_width: u32, max_height: u32) {
+        if !self.opened {
+            return;
+        }
+        let (encoded_w, encoded_h) = fit_size(self.pixel_w, self.pixel_h, max_width, max_height);
+        if encoded_w == self.info.encoded_width
+            && encoded_h == self.info.encoded_height
+            && self.worker.is_some()
+        {
+            return;
+        }
+        self.info.encoded_width = encoded_w;
+        self.info.encoded_height = encoded_h;
+        self.close();
+        self.start_worker();
     }
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {

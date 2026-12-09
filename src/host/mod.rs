@@ -24,8 +24,14 @@ pub struct RawFrame {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopInfo {
+    /// Width of the input coordinate space. Points on macOS, physical pixels
+    /// on Windows.
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Physical pixels of the desktop. On a retina display this is larger
+    /// than `screen_width`.
+    pub pixel_width: u32,
+    pub pixel_height: u32,
     pub encoded_width: u32,
     pub encoded_height: u32,
     pub origin_x: i32,
@@ -34,6 +40,9 @@ pub struct DesktopInfo {
 
 pub trait FrameSource: Send {
     fn open(&mut self, max_width: u32, max_height: u32) -> Result<DesktopInfo>;
+    /// Change the encoded size used by later frames. `max_width` and
+    /// `max_height` are in physical pixels.
+    fn set_limit(&mut self, _max_width: u32, _max_height: u32) {}
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
     fn close(&mut self) {}
 }

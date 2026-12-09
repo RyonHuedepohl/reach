@@ -1,9 +1,10 @@
 //! Desktop window: nearby peers, the allow prompt, the remote view, and the
 //! sharing indicator that stays visible for the whole session.
 
-use reach::geom::{letterbox, map_pointer, Rect};
+use reach::geom::{map_pointer, place_image, Rect};
 use reach::keys::{hid_from_egui, modifier_bits, modifier_hid};
-use reach::proto::{KeyEvent, Pointer, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use reach::proto::{KeyEvent, Pointer, StreamSettings, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, MAX_LONG_SIDE};
+use reach::quality::StreamQuality;
 use reach::service::{AppLaunch, Command, UiEvent};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Modal,
@@ -39,6 +40,7 @@ pub struct ReachApp {
     error: Option<String>,
     peer_check: Option<PeerCheck>,
     port: Option<u16>,
+    lan: Vec<String>,
     connect_text: String,
     texture: Option<TextureHandle>,
     remote_w: u32,
@@ -53,6 +55,9 @@ pub struct ReachApp {
     fps: f32,
     kbps: f32,
     stop_sent: bool,
+    quality: StreamQuality,
+    sent_stream: Option<StreamSettings>,
+    want_nearest: bool,
 }
 
 impl ReachApp {
@@ -71,6 +76,7 @@ impl ReachApp {
             error: None,
             peer_check: None,
             port: None,
+            lan: Vec::new(),
             connect_text: String::new(),
             texture: None,
             remote_w: 0,
@@ -85,6 +91,19 @@ impl ReachApp {
             fps: 0.0,
             kbps: 0.0,
             stop_sent: false,
+            quality: StreamQuality::Balanced,
+            sent_stream: None,
+            want_nearest: false,
+        }
+    }
+
+    fn listening_status(&self) -> String {
+        if let Some(addr) = self.lan.first() {
+            format!("Listening at {addr}")
+        } else if let Some(port) = self.port {
+            format!("Listening on port {port}")
+        } else {
+            "Starting".into()
         }
     }
 
@@ -119,9 +138,10 @@ impl ReachApp {
     fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                UiEvent::Listening { port } => {
+                UiEvent::Listening { port, addresses } => {
                     self.port = Some(port);
-                    self.status = format!("Listening on port {port}");
+                    self.lan = addresses.iter().map(|addr| addr.to_string()).collect();
+                    self.status = self.listening_status();
                 }
                 UiEvent::Status(text) => self.status = text,
                 UiEvent::Peers(peers) => self.peers = peers,
@@ -162,8 +182,8 @@ impl ReachApp {
                     *reach::lock(&self.frames.latest) = None;
                     if reason != "disconnected" {
                         self.status = reason;
-                    } else if let Some(port) = self.port {
-                        self.status = format!("Listening on port {port}");
+                    } else if self.port.is_some() {
+                        self.status = self.listening_status();
                     }
                 }
                 UiEvent::Error(text) => {
@@ -172,8 +192,8 @@ impl ReachApp {
                     if matches!(self.mode, Mode::Connecting) {
                         self.mode = Mode::Home;
                     }
-                    if let Some(port) = self.port {
-                        self.status = format!("Listening on port {port}");
+                    if self.port.is_some() {
+                        self.status = self.listening_status();
                     }
                 }
             }
@@ -192,10 +212,15 @@ impl ReachApp {
             [frame.width as usize, frame.height as usize],
             &frame.rgba,
         );
-        if let Some(texture) = &mut self.texture {
-            texture.set(image, TextureOptions::LINEAR);
+        let options = if self.want_nearest {
+            TextureOptions::NEAREST
         } else {
-            self.texture = Some(ctx.load_texture("remote", image, TextureOptions::LINEAR));
+            TextureOptions::LINEAR
+        };
+        if let Some(texture) = &mut self.texture {
+            texture.set(image, options);
+        } else {
+            self.texture = Some(ctx.load_texture("remote", image, options));
         }
         self.remote_w = frame.width;
         self.remote_h = frame.height;
@@ -322,6 +347,9 @@ impl eframe::App for ReachApp {
                     } else if bar_disconnect && quiet_button(ui, "Disconnect").clicked() {
                         self.request_stop();
                     }
+                    if viewing {
+                        self.quality_combo(ui);
+                    }
                 });
             });
         });
@@ -383,6 +411,7 @@ impl eframe::App for ReachApp {
                 self.request_stop();
             }
         }
+        self.push_stream(ctx, false);
         let interval = if viewing { 16 } else { 200 };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
@@ -431,6 +460,20 @@ impl ReachApp {
                 }
             });
             ui.add_space(12.0);
+            ui.label(RichText::new("On this network").small().color(colors().muted));
+            if self.lan.is_empty() {
+                ui.label(RichText::new("Waiting for an address").color(colors().ink));
+            } else {
+                for addr in &self.lan {
+                    ui.label(RichText::new(addr).strong().color(colors().ink));
+                }
+            }
+            ui.label(
+                RichText::new("Use this address if the other computer does not list this one under Nearby.")
+                    .small()
+                    .color(colors().muted),
+            );
+            ui.add_space(12.0);
             ui.label(RichText::new("Fingerprint").small().color(colors().muted));
             ui.label(RichText::new(&self.short_fingerprint).size(20.0).strong().color(colors().ink));
             ui.add(
@@ -442,6 +485,28 @@ impl ReachApp {
                     .small()
                     .color(colors().muted),
             );
+        });
+
+        ui.add_space(18.0);
+        section_label(ui, "Stream");
+        card(ui, |ui| {
+            ui.label(
+                RichText::new("Quality applies to the next connection and to a session already open. Retina asks for this display's physical pixels.")
+                    .small()
+                    .color(colors().muted),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for quality in StreamQuality::ALL {
+                    let selected = self.quality == quality;
+                    if quality_choice(ui, quality.label(), selected).clicked() {
+                        self.quality = quality;
+                        self.push_stream(ui.ctx(), true);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(self.quality.detail()).small().color(colors().muted));
         });
 
         ui.add_space(18.0);
@@ -484,6 +549,7 @@ impl ReachApp {
                     self.mode = Mode::Connecting;
                     self.error = None;
                     self.peer_check = None;
+                    self.push_stream(ui.ctx(), true);
                     self.send(Command::Connect(peer));
                 }
         });
@@ -509,6 +575,7 @@ impl ReachApp {
                         self.mode = Mode::Connecting;
                         self.error = None;
                         self.peer_check = None;
+                        self.push_stream(ui.ctx(), true);
                         self.send(Command::ConnectAddr {
                             addr,
                             name: addr.to_string(),
@@ -644,21 +711,76 @@ impl ReachApp {
             });
     }
 
+    fn surface_pixels(ctx: &egui::Context) -> (u32, u32) {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let rect = ctx.available_rect();
+        let width = (rect.width() * ppp).round();
+        let height = (rect.height() * ppp).round();
+        (
+            (width as u32).clamp(16, MAX_LONG_SIDE),
+            (height as u32).clamp(16, MAX_LONG_SIDE),
+        )
+    }
+
+    fn push_stream(&mut self, ctx: &egui::Context, force: bool) {
+        let (width, height) = Self::surface_pixels(ctx);
+        let settings = self.quality.settings(width, height);
+        if !force {
+            if let Some(sent) = self.sent_stream {
+                if sent == settings {
+                    return;
+                }
+                // Retina tracks the window. Ignore small resizes so a drag does
+                // not restart capture on every pixel.
+                if self.quality == StreamQuality::Retina
+                    && sent.max_width.abs_diff(settings.max_width) < 64
+                    && sent.max_height.abs_diff(settings.max_height) < 64
+                {
+                    return;
+                }
+            }
+        }
+        self.sent_stream = Some(settings);
+        self.send(Command::SetStream(settings));
+    }
+
+    fn quality_combo(&mut self, ui: &mut egui::Ui) {
+        let mut next = self.quality;
+        egui::ComboBox::from_id_salt("stream-quality")
+            .selected_text(self.quality.label())
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                for quality in StreamQuality::ALL {
+                    ui.selectable_value(&mut next, quality, quality.label());
+                }
+            });
+        if next != self.quality {
+            self.quality = next;
+            self.push_stream(ui.ctx(), true);
+        }
+    }
+
     fn paint_remote(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let bounds = ui.available_rect_before_wrap();
+        let ppp = ctx.pixels_per_point().max(1.0);
         let dest = if self.remote_w > 0 && self.remote_h > 0 {
-            let fitted = letterbox(
+            let placed = place_image(
                 Rect {
-                    x: bounds.left(),
-                    y: bounds.top(),
-                    w: bounds.width(),
-                    h: bounds.height(),
+                    x: bounds.left() * ppp,
+                    y: bounds.top() * ppp,
+                    w: bounds.width() * ppp,
+                    h: bounds.height() * ppp,
                 },
                 self.remote_w as f32,
                 self.remote_h as f32,
             );
-            egui::Rect::from_min_size(egui::pos2(fitted.x, fitted.y), egui::vec2(fitted.w, fitted.h))
+            self.want_nearest = placed.nearest;
+            egui::Rect::from_min_size(
+                egui::pos2(placed.rect.x / ppp, placed.rect.y / ppp),
+                egui::vec2(placed.rect.w / ppp, placed.rect.h / ppp),
+            )
         } else {
+            self.want_nearest = false;
             bounds
         };
         if let Some(texture) = &self.texture {
@@ -892,6 +1014,26 @@ fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .corner_radius(8)
             .min_size(Vec2::new(96.0, 32.0)),
     )
+}
+
+fn quality_choice(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    if selected {
+        ui.add(
+            Button::new(RichText::new(label).color(Color32::WHITE).strong())
+                .fill(colors().accent)
+                .stroke(Stroke::NONE)
+                .corner_radius(8)
+                .min_size(Vec2::new(88.0, 32.0)),
+        )
+    } else {
+        ui.add(
+            Button::new(RichText::new(label).color(colors().ink))
+                .fill(colors().card)
+                .stroke(Stroke::new(1.0_f32, colors().line))
+                .corner_radius(8)
+                .min_size(Vec2::new(88.0, 32.0)),
+        )
+    }
 }
 
 fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

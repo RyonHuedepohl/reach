@@ -1,8 +1,9 @@
 //! DXGI Desktop Duplication capture and SendInput injection.
 //!
-//! If duplication cannot start, capture falls back to GDI so a session can
-//! still share the primary display. Input uses absolute mouse coordinates and
-//! scan codes derived from the shared HID usages.
+//! Duplication is tried on every attached output. A display driver that does
+//! not implement it, such as the Hyper-V video adapter, falls through to
+//! Windows.Graphics.Capture and then to GDI. Input uses absolute mouse
+//! coordinates and scan codes derived from the shared HID usages.
 
 use crate::geom::{button_edges, PointerMapper};
 use crate::host::encode::{fit_size, scale_bgra};
@@ -12,10 +13,14 @@ use crate::proto::{KeyEvent, Pointer, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use anyhow::{anyhow, bail, Context, Result};
 use std::thread;
 use std::time::Duration;
-use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::core::{Interface, HSTRING};
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
@@ -23,12 +28,20 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
 };
+use windows::Win32::Graphics::Gdi::MonitorFromPoint;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, MONITOR_DEFAULTTOPRIMARY,
+    SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -54,10 +67,23 @@ pub fn enable_dpi_awareness() {
 
 pub struct WinCapture {
     duplication: Option<Duplication>,
+    graphics: Option<GraphicsCapture>,
     using_dxgi: bool,
     want_seed: bool,
     info: DesktopInfo,
     last_hash: u64,
+}
+
+struct GraphicsCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    #[allow(dead_code)]
+    session: GraphicsCaptureSession,
+    #[allow(dead_code)]
+    item: GraphicsCaptureItem,
+    width: u32,
+    height: u32,
 }
 
 struct Duplication {
@@ -68,17 +94,22 @@ struct Duplication {
     height: u32,
     origin_x: i32,
     origin_y: i32,
+    last_desktop: Vec<u8>,
+    last_cursor: (i32, i32),
 }
 
 impl WinCapture {
     pub fn new() -> Self {
         Self {
             duplication: None,
+            graphics: None,
             using_dxgi: false,
             want_seed: true,
             info: DesktopInfo {
                 screen_width: 1,
                 screen_height: 1,
+                pixel_width: 1,
+                pixel_height: 1,
                 encoded_width: 1,
                 encoded_height: 1,
                 origin_x: 0,
@@ -100,8 +131,32 @@ impl WinCapture {
         self.info.screen_height = dup.height;
         self.info.origin_x = dup.origin_x;
         self.info.origin_y = dup.origin_y;
+        self.graphics = None;
         self.duplication = Some(dup);
         self.using_dxgi = true;
+        Ok(())
+    }
+
+    fn init_graphics(&mut self) -> Result<()> {
+        enable_dpi_awareness();
+        let capture = unsafe { create_graphics_capture() }.context("windows graphics capture")?;
+        let (origin_x, origin_y, width, height) = primary_rect()?;
+        self.info.origin_x = origin_x;
+        self.info.origin_y = origin_y;
+        self.info.screen_width = width.max(capture.width);
+        self.info.screen_height = height.max(capture.height);
+        if capture.width > 0 && capture.height > 0 {
+            self.info.screen_width = capture.width;
+            self.info.screen_height = capture.height;
+        }
+        self.duplication = None;
+        self.graphics = Some(capture);
+        self.using_dxgi = false;
+        tracing::info!(
+            width = self.info.screen_width,
+            height = self.info.screen_height,
+            "using Windows graphics capture"
+        );
         Ok(())
     }
 }
@@ -109,13 +164,18 @@ impl WinCapture {
 impl FrameSource for WinCapture {
     fn open(&mut self, max_width: u32, max_height: u32) -> Result<DesktopInfo> {
         if let Err(err) = self.init_dxgi() {
-            tracing::warn!("DXGI capture unavailable, using GDI: {err:#}");
-            let (origin_x, origin_y, width, height) = primary_rect()?;
-            self.info.origin_x = origin_x;
-            self.info.origin_y = origin_y;
-            self.info.screen_width = width;
-            self.info.screen_height = height;
-            self.using_dxgi = false;
+            tracing::warn!("desktop duplication unavailable: {err:#}");
+            if let Err(graphics_err) = self.init_graphics() {
+                tracing::warn!("graphics capture unavailable, using GDI: {graphics_err:#}");
+                let (origin_x, origin_y, width, height) = primary_rect()?;
+                self.info.origin_x = origin_x;
+                self.info.origin_y = origin_y;
+                self.info.screen_width = width;
+                self.info.screen_height = height;
+                self.duplication = None;
+                self.graphics = None;
+                self.using_dxgi = false;
+            }
         }
         let (encoded_w, encoded_h) = fit_size(
             self.info.screen_width,
@@ -123,10 +183,23 @@ impl FrameSource for WinCapture {
             max_width,
             max_height,
         );
+        self.info.pixel_width = self.info.screen_width;
+        self.info.pixel_height = self.info.screen_height;
         self.info.encoded_width = encoded_w;
         self.info.encoded_height = encoded_h;
         self.want_seed = true;
         Ok(self.info)
+    }
+
+    fn set_limit(&mut self, max_width: u32, max_height: u32) {
+        let (encoded_w, encoded_h) = fit_size(
+            self.info.pixel_width,
+            self.info.pixel_height,
+            max_width,
+            max_height,
+        );
+        self.info.encoded_width = encoded_w;
+        self.info.encoded_height = encoded_h;
     }
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
@@ -143,7 +216,7 @@ impl FrameSource for WinCapture {
                     tracing::warn!("desktop duplication access lost, reinitializing");
                     self.duplication = None;
                     self.using_dxgi = false;
-                    if self.init_dxgi().is_err() {
+                    if self.init_dxgi().is_err() && self.init_graphics().is_err() {
                         let bgra = capture_gdi(
                             self.info.origin_x,
                             self.info.origin_y,
@@ -152,13 +225,17 @@ impl FrameSource for WinCapture {
                         )?;
                         return Ok(Some(self.finish(bgra)?));
                     }
-                    let bgra = capture_gdi(
-                        self.info.origin_x,
-                        self.info.origin_y,
-                        self.info.screen_width,
-                        self.info.screen_height,
-                    )?;
-                    return Ok(Some(self.finish(bgra)?));
+                    return self.next_frame();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(graphics) = self.graphics.as_mut() {
+            match graphics.acquire() {
+                Ok(Some(bgra)) => return Ok(Some(self.finish(bgra)?)),
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(4));
+                    return Ok(None);
                 }
                 Err(err) => return Err(err),
             }
@@ -179,6 +256,7 @@ impl FrameSource for WinCapture {
 
     fn close(&mut self) {
         self.duplication = None;
+        self.graphics = None;
     }
 }
 
@@ -195,6 +273,15 @@ impl WinCapture {
                 }
             }
         }
+        if let Some(graphics) = self.graphics.as_mut() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if let Some(bgra) = graphics.acquire()? {
+                    return Ok(bgra);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         capture_gdi(
             self.info.origin_x,
             self.info.origin_y,
@@ -204,13 +291,15 @@ impl WinCapture {
     }
 
     fn finish(&mut self, mut bgra: Vec<u8>) -> Result<RawFrame> {
-        let _ = composite_cursor(
-            &mut bgra,
-            self.info.screen_width,
-            self.info.screen_height,
-            self.info.origin_x,
-            self.info.origin_y,
-        );
+        if self.duplication.is_some() {
+            let _ = composite_cursor(
+                &mut bgra,
+                self.info.screen_width,
+                self.info.screen_height,
+                self.info.origin_x,
+                self.info.origin_y,
+            );
+        }
         self.last_hash = sample_hash(&bgra);
         let scaled = scale_bgra(
             &bgra,
@@ -229,16 +318,50 @@ impl WinCapture {
 
 impl Duplication {
     fn acquire(&mut self) -> Result<Option<Vec<u8>>> {
+        let image = unsafe { self.acquire_image() }?;
+        if let Some(bgra) = image {
+            self.last_desktop = bgra.clone();
+            self.note_cursor();
+            return Ok(Some(bgra));
+        }
+        if self.cursor_moved() && !self.last_desktop.is_empty() {
+            return Ok(Some(self.last_desktop.clone()));
+        }
+        Ok(None)
+    }
+
+    fn note_cursor(&mut self) {
+        if let Some(pos) = cursor_pos() {
+            self.last_cursor = pos;
+        }
+    }
+
+    fn cursor_moved(&mut self) -> bool {
+        let Some(pos) = cursor_pos() else {
+            return false;
+        };
+        if pos == self.last_cursor {
+            return false;
+        }
+        self.last_cursor = pos;
+        true
+    }
+
+    unsafe fn acquire_image(&mut self) -> Result<Option<Vec<u8>>> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            if let Err(err) = self.output.AcquireNextFrame(33, &mut info, &mut resource) {
+            if let Err(err) = self.output.AcquireNextFrame(16, &mut info, &mut resource) {
                 if timeout(&err) {
                     return Ok(None);
                 }
                 return Err(anyhow!(err));
             }
-            let resource = resource.context("duplication frame had no resource")?;
+            let _ = info;
+            let Some(resource) = resource else {
+                let _ = self.output.ReleaseFrame();
+                return Ok(None);
+            };
             let texture: ID3D11Texture2D = resource.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
@@ -275,12 +398,57 @@ impl Duplication {
 }
 
 unsafe fn create_duplication() -> Result<Duplication> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+    let mut errors = Vec::new();
+    let mut adapter_index = 0u32;
+    loop {
+        let adapter = match factory.EnumAdapters1(adapter_index) {
+            Ok(adapter) => adapter,
+            Err(_) => break,
+        };
+        adapter_index += 1;
+        let adapter: IDXGIAdapter = adapter.cast()?;
+        let adapter_name = wide_name(&adapter.GetDesc()?.Description);
+        let mut output_index = 0u32;
+        loop {
+            let output = match adapter.EnumOutputs(output_index) {
+                Ok(output) => output,
+                Err(_) => break,
+            };
+            output_index += 1;
+            let desc = output.GetDesc()?;
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            match duplicate_output(&adapter, &output, &desc) {
+                Ok(duplication) => {
+                    tracing::info!(adapter = %adapter_name, "desktop duplication started");
+                    return Ok(duplication);
+                }
+                Err(err) => {
+                    tracing::warn!(adapter = %adapter_name, "desktop duplication failed: {err:#}");
+                    errors.push(format!("{adapter_name}: {err:#}"));
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        bail!("no display output is attached");
+    }
+    bail!("{}", errors.join("; "))
+}
+
+unsafe fn duplicate_output(
+    adapter: &IDXGIAdapter,
+    output: &IDXGIOutput,
+    desc: &DXGI_OUTPUT_DESC,
+) -> Result<Duplication> {
     let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
     let mut device = None;
     let mut context = None;
     D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
+        Some(adapter),
+        D3D_DRIVER_TYPE_UNKNOWN,
         HMODULE::default(),
         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         Some(&levels),
@@ -292,21 +460,176 @@ unsafe fn create_duplication() -> Result<Duplication> {
     let device = device.context("D3D11 device")?;
     let context = context.context("D3D11 context")?;
     let dxgi: IDXGIDevice = device.cast()?;
-    let adapter: IDXGIAdapter = dxgi.GetAdapter()?;
-    let output = adapter.EnumOutputs(0)?;
     let output1: IDXGIOutput1 = output.cast()?;
-    let duplication = output1.DuplicateOutput(&dxgi)?;
-    let desc = output.GetDesc()?;
-    let rect = desc.DesktopCoordinates;
-    Ok(Duplication {
+    let mut last = None;
+    for attempt in 0..4 {
+        match output1.DuplicateOutput(&dxgi) {
+            Ok(duplication) => {
+                let rect = desc.DesktopCoordinates;
+                return Ok(Duplication {
+                    device,
+                    context,
+                    output: duplication,
+                    width: (rect.right - rect.left).max(1) as u32,
+                    height: (rect.bottom - rect.top).max(1) as u32,
+                    origin_x: rect.left,
+                    origin_y: rect.top,
+                    last_desktop: Vec::new(),
+                    last_cursor: (i32::MIN, i32::MIN),
+                });
+            }
+            Err(err) if err.code().0 as u32 == 0x887A0022 => {
+                last = Some(err);
+                if attempt + 1 < 4 {
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
+            Err(err) => return Err(anyhow!(err)),
+        }
+    }
+    match last {
+        Some(err) => Err(anyhow!(err).context("desktop duplication is not available")),
+        None => bail!("desktop duplication is not available"),
+    }
+}
+
+unsafe fn create_graphics_capture() -> Result<GraphicsCapture> {
+    let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    let (device, context) = create_capture_device()?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?;
+    let winrt_device: IDirect3DDevice = inspectable.cast()?;
+    let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if monitor.is_invalid() {
+        bail!("no primary monitor");
+    }
+    let class_name: HSTRING = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem");
+    let interop: IGraphicsCaptureItemInterop = RoGetActivationFactory(&class_name)?;
+    let item: GraphicsCaptureItem = interop.CreateForMonitor(monitor)?;
+    let size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &winrt_device,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        2,
+        size,
+    )?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(true);
+    session.StartCapture()?;
+    let mut capture = GraphicsCapture {
         device,
         context,
-        output: duplication,
-        width: (rect.right - rect.left).max(1) as u32,
-        height: (rect.bottom - rect.top).max(1) as u32,
-        origin_x: rect.left,
-        origin_y: rect.top,
-    })
+        pool,
+        session,
+        item,
+        width: size.Width.max(1) as u32,
+        height: size.Height.max(1) as u32,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    while std::time::Instant::now() < deadline {
+        if capture.acquire()?.is_some() {
+            return Ok(capture);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    bail!("graphics capture produced no frame")
+}
+
+unsafe fn create_capture_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0];
+    let mut last = None;
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        let mut device = None;
+        let mut context = None;
+        match D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        ) {
+            Ok(()) => {
+                let device = device.context("D3D11 device")?;
+                let context = context.context("D3D11 context")?;
+                return Ok((device, context));
+            }
+            Err(err) => last = Some(err),
+        }
+    }
+    match last {
+        Some(err) => Err(anyhow!(err).context("creating a D3D11 device")),
+        None => bail!("creating a D3D11 device"),
+    }
+}
+
+impl GraphicsCapture {
+    fn acquire(&mut self) -> Result<Option<Vec<u8>>> {
+        let frame = match self.pool.TryGetNextFrame() {
+            Ok(frame) => frame,
+            Err(_) => return Ok(None),
+        };
+        let surface = frame.Surface()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+        let copied = copy_texture(&self.device, &self.context, &texture);
+        let _ = frame.Close();
+        copied.map(Some)
+    }
+}
+
+fn copy_texture(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) -> Result<Vec<u8>> {
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.context("staging texture")?;
+        context.CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        let pitch = mapped.RowPitch as usize;
+        let mut bgra = vec![0u8; width * height * 4];
+        let src = mapped.pData as *const u8;
+        for y in 0..height {
+            std::ptr::copy_nonoverlapping(
+                src.add(y * pitch),
+                bgra.as_mut_ptr().add(y * width * 4),
+                width * 4,
+            );
+        }
+        context.Unmap(&staging, 0);
+        Ok(bgra)
+    }
+}
+
+fn wide_name(buf: &[u16]) -> String {
+    let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut cursor).ok()?;
+        Some((cursor.ptScreenPos.x, cursor.ptScreenPos.y))
+    }
 }
 
 fn timeout(err: &windows::core::Error) -> bool {
@@ -392,11 +715,6 @@ fn capture_gdi(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Result<
 }
 
 fn composite_cursor(bgra: &mut [u8], width: u32, height: u32, origin_x: i32, origin_y: i32) -> Result<()> {
-    let drawn = capture_gdi(origin_x, origin_y, width, height)?;
-    if drawn.len() == bgra.len() {
-        // Prefer the DXGI pixels. Cursor compositing onto a DXGI frame uses the
-        // same DrawIcon path as GDI when the cursor is visible.
-    }
     unsafe {
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
@@ -426,7 +744,6 @@ fn composite_cursor(bgra: &mut [u8], width: u32, height: u32, origin_x: i32, ori
         let _ = DeleteObject(dib.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
-        let _ = drawn;
         let _ = info;
     }
     Ok(())
@@ -654,7 +971,7 @@ mod tests {
         assert!(info.encoded_width > 0 && info.encoded_height > 0);
         let frame = capture.next_frame().expect("frame").expect("seed frame");
         assert_eq!(frame.width, info.encoded_width);
-        let encoded = crate::host::encode_jpeg(&frame.bgra, frame.width, frame.height).unwrap();
+        let encoded = crate::host::encode_jpeg(&frame.bgra, frame.width, frame.height, 80, true).unwrap();
         let (w, h, _) = crate::host::decode_jpeg(&encoded).unwrap();
         assert_eq!((w, h), (frame.width, frame.height));
         assert!(capture.using_dxgi(), "expected DXGI desktop duplication");

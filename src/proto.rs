@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 pub const CODEC_JPEG: u16 = 1;
 pub const DEFAULT_PORT: u16 = 51900;
 pub const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
@@ -23,6 +23,11 @@ pub const BTN_LEFT: u8 = 1;
 pub const BTN_RIGHT: u8 = 2;
 pub const BTN_MIDDLE: u8 = 4;
 
+/// 4:2:0 chroma. Smaller frames, softer color edges.
+pub const CHROMA_420: u8 = 0;
+/// 4:4:4 chroma. Keeps text and UI edges sharp.
+pub const CHROMA_444: u8 = 1;
+
 const HELLO: u16 = 1;
 const ACCEPT: u16 = 2;
 const REJECT: u16 = 3;
@@ -33,6 +38,7 @@ const POINTER: u16 = 7;
 const KEY: u16 = 8;
 const HEARTBEAT: u16 = 9;
 const GOODBYE: u16 = 10;
+const CONFIGURE: u16 = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -53,6 +59,43 @@ pub struct Reject {
     pub reason: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+    pub jpeg_quality: u8,
+    pub chroma: u8,
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            jpeg_quality: 78,
+            chroma: CHROMA_420,
+        }
+    }
+}
+
+impl StreamSettings {
+    pub fn clamped(self) -> Self {
+        Self {
+            max_width: self.max_width.clamp(16, MAX_LONG_SIDE),
+            max_height: self.max_height.clamp(16, MAX_LONG_SIDE),
+            max_fps: self.max_fps.clamp(1, 30),
+            jpeg_quality: self.jpeg_quality.clamp(30, 95),
+            chroma: if self.chroma == CHROMA_444 {
+                CHROMA_444
+            } else {
+                CHROMA_420
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDesktop {
     pub display_id: u32,
@@ -60,6 +103,8 @@ pub struct OpenDesktop {
     pub max_height: u32,
     pub max_fps: u32,
     pub codecs: Vec<u16>,
+    pub jpeg_quality: u8,
+    pub chroma: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +161,9 @@ pub enum Message {
     Key(KeyEvent),
     Heartbeat(Heartbeat),
     Goodbye(Goodbye),
+    /// Live quality change. Sent by the viewer after OpenDesktop and whenever
+    /// the chosen preset or the retina surface size changes.
+    Configure(StreamSettings),
 }
 
 impl Message {
@@ -131,6 +179,7 @@ impl Message {
             Message::Key(body) => (KEY, postcard::to_allocvec(body)?),
             Message::Heartbeat(body) => (HEARTBEAT, postcard::to_allocvec(body)?),
             Message::Goodbye(body) => (GOODBYE, postcard::to_allocvec(body)?),
+            Message::Configure(body) => (CONFIGURE, postcard::to_allocvec(body)?),
         };
         if payload.len() > MAX_FRAME_BYTES as usize {
             bail!("frame is larger than {MAX_FRAME_BYTES} bytes");
@@ -153,6 +202,7 @@ impl Message {
             KEY => Message::Key(postcard::from_bytes(bytes)?),
             HEARTBEAT => Message::Heartbeat(postcard::from_bytes(bytes)?),
             GOODBYE => Message::Goodbye(postcard::from_bytes(bytes)?),
+            CONFIGURE => Message::Configure(postcard::from_bytes(bytes)?),
             other => bail!("unknown message type {other}"),
         })
     }
@@ -312,6 +362,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn configure_round_trips() {
+        let message = Message::Configure(StreamSettings {
+            max_width: 1960,
+            max_height: 1400,
+            max_fps: 30,
+            jpeg_quality: 88,
+            chroma: CHROMA_444,
+        });
+        let (ty, payload) = message.encode().unwrap();
+        assert_eq!(ty, CONFIGURE);
+        assert_eq!(Message::decode(ty, &payload).unwrap(), message);
     }
 
     #[test]

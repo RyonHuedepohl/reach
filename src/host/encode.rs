@@ -4,8 +4,6 @@
 use crate::proto::MAX_LONG_SIDE;
 use anyhow::{bail, Context, Result};
 
-pub const JPEG_QUALITY: u8 = 93;
-
 pub fn fit_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let max_w = max_w.clamp(1, MAX_LONG_SIDE);
     let max_h = max_h.clamp(1, MAX_LONG_SIDE);
@@ -82,7 +80,7 @@ fn nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     dst
 }
 
-pub fn encode_jpeg(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+pub fn encode_jpeg(bgra: &[u8], width: u32, height: u32, quality: u8, chroma_444: bool) -> Result<Vec<u8>> {
     if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
         bail!("jpeg size {width}x{height} is outside the encoder range");
     }
@@ -90,11 +88,17 @@ pub fn encode_jpeg(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     if bgra.len() < need {
         bail!("jpeg source is shorter than {width}x{height}");
     }
+    let quality = quality.clamp(1, 100);
     let mut encoded = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, JPEG_QUALITY);
-    // 4:4:4 keeps text and UI edges sharp. The encoder's default below quality
-    // 90 is 4:2:0, which smears color even when the pixel size is native.
-    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, quality);
+    // 4:4:4 keeps text and UI edges sharp. 4:2:0 is smaller and is what the
+    // encoder would pick on its own below quality 90.
+    let sampling = if chroma_444 {
+        jpeg_encoder::SamplingFactor::F_1_1
+    } else {
+        jpeg_encoder::SamplingFactor::F_2_2
+    };
+    encoder.set_sampling_factor(sampling);
     encoder
         .encode(
             &bgra[..need],
@@ -152,7 +156,7 @@ mod tests {
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.copy_from_slice(&[20, 40, 60, 255]);
         }
-        let encoded = encode_jpeg(&bgra, 16, 16).unwrap();
+        let encoded = encode_jpeg(&bgra, 16, 16, 93, true).unwrap();
         let (w, h, rgba) = decode_jpeg(&encoded).unwrap();
         assert_eq!((w, h), (16, 16));
         assert_eq!(rgba.len(), 16 * 16 * 4);

@@ -9,6 +9,7 @@ pub mod identity;
 pub mod keys;
 pub mod priority;
 pub mod proto;
+pub mod quality;
 pub mod script;
 pub mod service;
 pub mod session;

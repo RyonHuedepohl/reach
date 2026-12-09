@@ -30,6 +30,50 @@ pub fn letterbox(bounds: Rect, img_w: f32, img_h: f32) -> Rect {
     }
 }
 
+/// Where a remote frame sits inside the viewer, in the same units as `bounds`
+/// (physical pixels when the caller is placing a retina image).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedImage {
+    pub rect: Rect,
+    /// True when each remote pixel maps to an integer number of destination
+    /// pixels, so nearest-neighbor sampling keeps text sharp.
+    pub nearest: bool,
+}
+
+/// Letterbox `img_w` x `img_h` inside `bounds`. When the fit is within 4% of an
+/// integer magnification of at least 1, snap to that integer so a retina
+/// window shows native pixels instead of a slightly scaled blur.
+pub fn place_image(bounds: Rect, img_w: f32, img_h: f32) -> PlacedImage {
+    let fitted = letterbox(bounds, img_w, img_h);
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return PlacedImage {
+            rect: fitted,
+            nearest: false,
+        };
+    }
+    let scale = fitted.w / img_w;
+    let rounded = scale.round();
+    if rounded >= 1.0 && (scale - rounded).abs() < 0.04 {
+        let w = img_w * rounded;
+        let h = img_h * rounded;
+        if w <= bounds.w + 0.5 && h <= bounds.h + 0.5 {
+            return PlacedImage {
+                rect: Rect {
+                    x: bounds.x + (bounds.w - w) * 0.5,
+                    y: bounds.y + (bounds.h - h) * 0.5,
+                    w,
+                    h,
+                },
+                nearest: true,
+            };
+        }
+    }
+    PlacedImage {
+        rect: fitted,
+        nearest: false,
+    }
+}
+
 /// Map a point in the letterboxed image to remote pixels.
 pub fn map_pointer(
     local_x: f32,
@@ -98,6 +142,41 @@ mod tests {
     }
 
     #[test]
+    fn retina_snaps_a_near_fit_to_native_pixels() {
+        let bounds = Rect { x: 10.0, y: 20.0, w: 1960.0, h: 1200.0 };
+        let placed = place_image(bounds, 1920.0, 1080.0);
+        assert!(placed.nearest);
+        assert!((placed.rect.w - 1920.0).abs() < 0.1);
+        assert!((placed.rect.h - 1080.0).abs() < 0.1);
+        assert!((placed.rect.x - 30.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn integer_magnification_stays_crisp() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 1940.0, h: 1100.0 };
+        let placed = place_image(bounds, 960.0, 540.0);
+        assert!(placed.nearest);
+        assert!((placed.rect.w - 1920.0).abs() < 0.1);
+        assert!((placed.rect.h - 1080.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn fractional_downscale_stays_filtered() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 1500.0, h: 900.0 };
+        let placed = place_image(bounds, 1920.0, 1080.0);
+        assert!(!placed.nearest);
+        assert!((placed.rect.w - 1500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn retina_point_rect_maps_onto_physical_pixels() {
+        let dest = Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 };
+        assert_eq!(map_pointer(0.0, 0.0, dest, 200, 100).unwrap(), (0, 0));
+        assert_eq!(map_pointer(99.9, 49.9, dest, 200, 100).unwrap(), (199, 99));
+        assert_eq!(map_pointer(50.0, 25.0, dest, 200, 100).unwrap(), (100, 50));
+    }
+
+    #[test]
     fn pointer_maps_center_to_center() {
         let dest = Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 };
         let (x, y) = map_pointer(60.0, 45.0, dest, 200, 100).unwrap();
@@ -121,6 +200,20 @@ mod tests {
             encoded_h: 500,
         };
         assert_eq!(mapper.to_screen(500, 250), (1100, 550));
+    }
+
+    #[test]
+    fn retina_host_maps_physical_pixels_back_to_points() {
+        let mapper = PointerMapper {
+            origin_x: 0,
+            origin_y: 0,
+            screen_w: 1440,
+            screen_h: 900,
+            encoded_w: 2880,
+            encoded_h: 1800,
+        };
+        assert_eq!(mapper.to_screen(1440, 900), (720, 450));
+        assert_eq!(mapper.to_screen(2879, 1799), (1439, 899));
     }
 
     #[test]

@@ -133,6 +133,7 @@ async fn run_viewer(config: ScriptConfig) -> Result<()> {
             frames,
             stop,
             input: input_rx,
+            stream: crate::proto::StreamSettings::default(),
         },
     )
     .await?;

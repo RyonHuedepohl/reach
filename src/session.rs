@@ -2,11 +2,11 @@
 //! Control writes are preferred over video, and video keeps only the latest frame.
 
 use crate::geom::PointerMapper;
-use crate::host::{encode_jpeg, DesktopInfo, FrameSource, InputInject};
+use crate::host::{encode_jpeg, fit_size, DesktopInfo, FrameSource, InputInject};
 use crate::identity::{Identity, TrustDecision};
 use crate::proto::{
     read_message, write_message, Accept, DesktopReady, Goodbye, Heartbeat, Hello, Message,
-    MessageReader, OpenDesktop, Reject, VideoFrame, CODEC_JPEG, MAX_LONG_SIDE,
+    MessageReader, OpenDesktop, Reject, StreamSettings, VideoFrame, CHROMA_444, CODEC_JPEG,
     PROTO_VERSION, ROLE_VIEWER,
 };
 use crate::service::{FrameSlot, UiEvent};
@@ -48,6 +48,7 @@ pub struct ViewerSession {
     pub frames: Arc<FrameSlot>,
     pub stop: Stop,
     pub input: mpsc::UnboundedReceiver<Message>,
+    pub stream: StreamSettings,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,21 +185,19 @@ pub async fn host_session(mut tls: ServerStream, mut session: HostSession) -> Re
         .await;
         bail!("viewer did not offer jpeg");
     }
-    let max_w = open.max_width.clamp(16, MAX_LONG_SIDE);
-    let max_h = open.max_height.clamp(16, MAX_LONG_SIDE);
-    let max_fps = open.max_fps.clamp(1, 30);
+    let settings = StreamSettings {
+        max_width: open.max_width,
+        max_height: open.max_height,
+        max_fps: open.max_fps,
+        jpeg_quality: open.jpeg_quality,
+        chroma: open.chroma,
+    }
+    .clamped();
     let info = session
         .source
-        .open(max_w, max_h)
+        .open(settings.max_width, settings.max_height)
         .context("opening the desktop")?;
-    session.inject.set_geometry(PointerMapper {
-        origin_x: info.origin_x,
-        origin_y: info.origin_y,
-        screen_w: info.screen_width,
-        screen_h: info.screen_height,
-        encoded_w: info.encoded_width,
-        encoded_h: info.encoded_height,
-    });
+    apply_stream(&mut session.inject, info, settings);
     write_message(
         &mut tls,
         &Message::DesktopReady(DesktopReady {
@@ -213,12 +212,13 @@ pub async fn host_session(mut tls: ServerStream, mut session: HostSession) -> Re
         peer_name: hello.name.clone(),
     });
     let (video_tx, video_rx) = watch::channel(None::<Vec<u8>>);
+    let (settings_tx, settings_rx) = watch::channel(settings);
     let (fatal_tx, fatal_rx) = mpsc::unbounded_channel();
     let capture = std::thread::spawn({
         let stop = session.stop.clone();
         let video = VideoSlot { tx: video_tx };
         let mut source = session.source;
-        move || capture_loop(&mut source, info, max_fps, stop, video, fatal_tx)
+        move || capture_loop(&mut source, settings_rx, stop, video, fatal_tx)
     });
     let stop = session.stop.clone();
     duplex_loop(tls, video_rx, None, &stop, Some(fatal_rx), |message| match message {
@@ -228,6 +228,11 @@ pub async fn host_session(mut tls: ServerStream, mut session: HostSession) -> Re
         }
         Message::Key(key) => {
             session.inject.key(&key);
+            true
+        }
+        Message::Configure(cfg) => {
+            let cfg = apply_stream(&mut session.inject, info, cfg);
+            let _ = settings_tx.send(cfg);
             true
         }
         Message::Heartbeat(_) => true,
@@ -266,17 +271,42 @@ async fn ask_user(
     Ok(allowed)
 }
 
+fn apply_stream(inject: &mut Box<dyn InputInject>, info: DesktopInfo, settings: StreamSettings) -> StreamSettings {
+    let settings = settings.clamped();
+    let (encoded_w, encoded_h) = fit_size(
+        info.pixel_width,
+        info.pixel_height,
+        settings.max_width,
+        settings.max_height,
+    );
+    inject.set_geometry(PointerMapper {
+        origin_x: info.origin_x,
+        origin_y: info.origin_y,
+        screen_w: info.screen_width,
+        screen_h: info.screen_height,
+        encoded_w,
+        encoded_h,
+    });
+    settings
+}
+
 fn capture_loop(
     source: &mut Box<dyn FrameSource>,
-    info: DesktopInfo,
-    max_fps: u32,
+    settings_rx: watch::Receiver<StreamSettings>,
     stop: Stop,
     video: VideoSlot,
     fatal: mpsc::UnboundedSender<String>,
 ) {
-    let interval = Duration::from_millis(1000 / max_fps.max(1) as u64);
+    let mut applied_limit = (0u32, 0u32);
     let mut sequence = 1u64;
     while !stop.is_cancelled() {
+        let settings = *settings_rx.borrow();
+        let interval = Duration::from_millis(1000 / settings.max_fps.max(1) as u64);
+        let limit = (settings.max_width, settings.max_height);
+        if limit != applied_limit {
+            source.set_limit(settings.max_width, settings.max_height);
+            applied_limit = limit;
+        }
         let started = std::time::Instant::now();
         let frame = match source.next_frame() {
             Ok(frame) => frame,
@@ -286,7 +316,13 @@ fn capture_loop(
             }
         };
         if let Some(frame) = frame {
-            match encode_jpeg(&frame.bgra, frame.width, frame.height) {
+            match encode_jpeg(
+                &frame.bgra,
+                frame.width,
+                frame.height,
+                settings.jpeg_quality,
+                settings.chroma == CHROMA_444,
+            ) {
                 Ok(bytes) => {
                     let message = Message::VideoFrame(VideoFrame {
                         sequence,
@@ -316,7 +352,6 @@ fn capture_loop(
         }
     }
     source.close();
-    let _ = info;
 }
 
 /// One task owns the TLS stream, so reads and writes cannot deadlock on a
@@ -486,10 +521,12 @@ pub async fn viewer_session(mut tls: ClientStream, session: ViewerSession) -> Re
         &mut tls,
         &Message::OpenDesktop(OpenDesktop {
             display_id: 0,
-            max_width: MAX_LONG_SIDE,
-            max_height: MAX_LONG_SIDE,
-            max_fps: 30,
+            max_width: session.stream.max_width,
+            max_height: session.stream.max_height,
+            max_fps: session.stream.max_fps,
             codecs: vec![CODEC_JPEG],
+            jpeg_quality: session.stream.jpeg_quality,
+            chroma: session.stream.chroma,
         }),
     )
     .await?;
@@ -670,6 +707,7 @@ mod tests {
                     frames,
                     stop: viewer_stop,
                     input: input_rx,
+                    stream: StreamSettings::default(),
                 },
             )
             .await

@@ -34,6 +34,8 @@ impl FakeSource {
             info: DesktopInfo {
                 screen_width: 16,
                 screen_height: 16,
+                pixel_width: 16,
+                pixel_height: 16,
                 encoded_width: 16,
                 encoded_height: 16,
                 origin_x: 0,
