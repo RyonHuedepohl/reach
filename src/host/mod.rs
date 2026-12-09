@@ -9,7 +9,9 @@ mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub use encode::{decode_jpeg, encode_jpeg, fit_size, scale_bgra};
+pub use encode::{
+    cover_source_rect, decode_jpeg, encode_jpeg, fit_size, match_size, scale_bgra, scale_bgra_cover,
+};
 pub use fake::{FakeInject, FakeSource, Injected};
 use crate::geom::PointerMapper;
 use crate::proto::{KeyEvent, Pointer};

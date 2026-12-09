@@ -1,5 +1,5 @@
 //! Viewer-selected stream settings. The host still caps the long side at
-//! [`crate::proto::MAX_LONG_SIDE`] and never exceeds the desktop's pixel size.
+//! [`crate::proto::MAX_LONG_SIDE`] and never exceeds that encode size.
 
 use crate::proto::{StreamSettings, CHROMA_420, CHROMA_444, MAX_LONG_SIDE};
 
@@ -8,18 +8,19 @@ pub enum StreamQuality {
     Smooth,
     Balanced,
     Sharp,
-    Retina,
+    /// Encode exactly to the client window so the remote desktop fills it.
+    Match,
 }
 
 impl StreamQuality {
-    pub const ALL: [Self; 4] = [Self::Smooth, Self::Balanced, Self::Sharp, Self::Retina];
+    pub const ALL: [Self; 4] = [Self::Smooth, Self::Balanced, Self::Sharp, Self::Match];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Smooth => "Smooth",
             Self::Balanced => "Balanced",
             Self::Sharp => "Sharp",
-            Self::Retina => "Retina",
+            Self::Match => "Match window",
         }
     }
 
@@ -27,13 +28,13 @@ impl StreamQuality {
         match self {
             Self::Smooth => "1280px, 30 fps, smaller frames",
             Self::Balanced => "1080p, 30 fps",
-            Self::Sharp => "1080p, full color, sharper text",
-            Self::Retina => "This screen's pixels, full color",
+            Self::Sharp => "1080p, full color, high JPEG quality",
+            Self::Match => "Tracks this window’s pixels so the desktop fills it",
         }
     }
 
-    /// `surface_px` is the viewer area in physical pixels. Retina asks the host
-    /// for that many pixels so a 2x display is not sent a 1x image to stretch.
+    /// `surface_px` is the viewer area in physical pixels. Match uses it as the
+    /// exact encode size so the host cover-scales into the client window.
     pub fn settings(self, surface_px_w: u32, surface_px_h: u32) -> StreamSettings {
         match self {
             Self::Smooth => StreamSettings {
@@ -54,14 +55,14 @@ impl StreamQuality {
                 max_width: 1920,
                 max_height: 1080,
                 max_fps: 24,
-                jpeg_quality: 90,
+                jpeg_quality: 95,
                 chroma: CHROMA_444,
             },
-            Self::Retina => StreamSettings {
+            Self::Match => StreamSettings {
                 max_width: surface_px_w.clamp(16, MAX_LONG_SIDE),
                 max_height: surface_px_h.clamp(16, MAX_LONG_SIDE),
                 max_fps: 30,
-                jpeg_quality: 88,
+                jpeg_quality: 95,
                 chroma: CHROMA_444,
             },
         }
@@ -83,11 +84,11 @@ mod tests {
     }
 
     #[test]
-    fn retina_uses_the_viewer_surface_and_the_long_side_cap() {
-        let native = StreamQuality::Retina.settings(1960, 1400);
-        assert_eq!((native.max_width, native.max_height), (1960, 1400));
-        assert_eq!(native.chroma, CHROMA_444);
-        let huge = StreamQuality::Retina.settings(6000, 4000);
+    fn match_tracks_the_client_window() {
+        let matched = StreamQuality::Match.settings(1960, 1400);
+        assert_eq!((matched.max_width, matched.max_height), (1960, 1400));
+        assert_eq!(matched.chroma, CHROMA_444);
+        let huge = StreamQuality::Match.settings(6000, 4000);
         assert_eq!((huge.max_width, huge.max_height), (MAX_LONG_SIDE, MAX_LONG_SIDE));
     }
 }

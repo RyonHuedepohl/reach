@@ -40,37 +40,49 @@ pub struct PlacedImage {
     pub nearest: bool,
 }
 
-/// Letterbox `img_w` x `img_h` inside `bounds`. When the fit is within 4% of an
-/// integer magnification of at least 1, snap to that integer so a retina
-/// window shows native pixels instead of a slightly scaled blur.
+/// Letterbox `img_w` x `img_h` inside `bounds`, scaling up or down so the
+/// remote desktop fills the viewer on one axis while keeping aspect ratio.
 pub fn place_image(bounds: Rect, img_w: f32, img_h: f32) -> PlacedImage {
     let fitted = letterbox(bounds, img_w, img_h);
-    if img_w <= 0.0 || img_h <= 0.0 {
-        return PlacedImage {
-            rect: fitted,
-            nearest: false,
-        };
-    }
-    let scale = fitted.w / img_w;
-    let rounded = scale.round();
-    if rounded >= 1.0 && (scale - rounded).abs() < 0.04 {
-        let w = img_w * rounded;
-        let h = img_h * rounded;
-        if w <= bounds.w + 0.5 && h <= bounds.h + 0.5 {
-            return PlacedImage {
-                rect: Rect {
-                    x: bounds.x + (bounds.w - w) * 0.5,
-                    y: bounds.y + (bounds.h - h) * 0.5,
-                    w,
-                    h,
-                },
-                nearest: true,
-            };
-        }
-    }
     PlacedImage {
         rect: fitted,
-        nearest: false,
+        nearest: true,
+    }
+}
+
+/// Place the remote frame at true 1:1 physical pixels inside `bounds_points`.
+///
+/// `img_w` / `img_h` are encoded frame pixels. `pixels_per_point` converts to
+/// egui points. If the 1:1 rect does not fit, scale down uniformly just enough
+/// to fit — never scale up, so text is never softened by magnification.
+pub fn place_1to1(
+    bounds_points: Rect,
+    img_w: f32,
+    img_h: f32,
+    pixels_per_point: f32,
+) -> PlacedImage {
+    let ppp = pixels_per_point.max(1.0);
+    if img_w <= 0.0 || img_h <= 0.0 || bounds_points.w <= 0.0 || bounds_points.h <= 0.0 {
+        return PlacedImage {
+            rect: bounds_points,
+            nearest: true,
+        };
+    }
+    let native_w = img_w / ppp;
+    let native_h = img_h / ppp;
+    let scale = (bounds_points.w / native_w)
+        .min(bounds_points.h / native_h)
+        .min(1.0);
+    let w = native_w * scale;
+    let h = native_h * scale;
+    PlacedImage {
+        rect: Rect {
+            x: bounds_points.x + (bounds_points.w - w) * 0.5,
+            y: bounds_points.y + (bounds_points.h - h) * 0.5,
+            w,
+            h,
+        },
+        nearest: true,
     }
 }
 
@@ -99,26 +111,50 @@ pub fn map_pointer(
 }
 
 /// Maps encoded remote pixels back onto the host desktop.
+///
+/// `src_*` is the desktop region visible in the encoded frame after cover-crop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerMapper {
     pub origin_x: i32,
     pub origin_y: i32,
-    pub screen_w: u32,
-    pub screen_h: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
     pub encoded_w: u32,
     pub encoded_h: u32,
 }
 
 impl PointerMapper {
+    pub fn from_full_desktop(
+        origin_x: i32,
+        origin_y: i32,
+        screen_w: u32,
+        screen_h: u32,
+        encoded_w: u32,
+        encoded_h: u32,
+    ) -> Self {
+        Self {
+            origin_x,
+            origin_y,
+            src_x: 0,
+            src_y: 0,
+            src_w: screen_w.max(1),
+            src_h: screen_h.max(1),
+            encoded_w: encoded_w.max(1),
+            encoded_h: encoded_h.max(1),
+        }
+    }
+
     pub fn to_screen(&self, x: i32, y: i32) -> (i32, i32) {
         let ew = self.encoded_w.max(1) as i64;
         let eh = self.encoded_h.max(1) as i64;
-        let sw = self.screen_w.max(1) as i64;
-        let sh = self.screen_h.max(1) as i64;
+        let src_w = self.src_w.max(1) as i64;
+        let src_h = self.src_h.max(1) as i64;
         let x = (x as i64).clamp(0, ew - 1);
         let y = (y as i64).clamp(0, eh - 1);
-        let sx = self.origin_x as i64 + x * sw / ew;
-        let sy = self.origin_y as i64 + y * sh / eh;
+        let sx = self.origin_x as i64 + self.src_x as i64 + x * src_w / ew;
+        let sy = self.origin_y as i64 + self.src_y as i64 + y * src_h / eh;
         (sx as i32, sy as i32)
     }
 }
@@ -142,30 +178,30 @@ mod tests {
     }
 
     #[test]
-    fn retina_snaps_a_near_fit_to_native_pixels() {
-        let bounds = Rect { x: 10.0, y: 20.0, w: 1960.0, h: 1200.0 };
-        let placed = place_image(bounds, 1920.0, 1080.0);
+    fn one_to_one_centers_native_pixels_on_retina() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 1512.0, h: 900.0 };
+        let placed = place_1to1(bounds, 2880.0, 1206.0, 2.0);
         assert!(placed.nearest);
-        assert!((placed.rect.w - 1920.0).abs() < 0.1);
-        assert!((placed.rect.h - 1080.0).abs() < 0.1);
-        assert!((placed.rect.x - 30.0).abs() < 0.1);
+        assert!((placed.rect.w - 1440.0).abs() < 0.1);
+        assert!((placed.rect.h - 603.0).abs() < 0.1);
+        assert!((placed.rect.x - 36.0).abs() < 0.1);
     }
 
     #[test]
-    fn integer_magnification_stays_crisp() {
-        let bounds = Rect { x: 0.0, y: 0.0, w: 1940.0, h: 1100.0 };
-        let placed = place_image(bounds, 960.0, 540.0);
-        assert!(placed.nearest);
-        assert!((placed.rect.w - 1920.0).abs() < 0.1);
-        assert!((placed.rect.h - 1080.0).abs() < 0.1);
+    fn one_to_one_never_magnifies() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 3000.0, h: 2000.0 };
+        let placed = place_1to1(bounds, 1920.0, 1080.0, 2.0);
+        assert!((placed.rect.w - 960.0).abs() < 0.1);
+        assert!((placed.rect.h - 540.0).abs() < 0.1);
     }
 
     #[test]
-    fn fractional_downscale_stays_filtered() {
-        let bounds = Rect { x: 0.0, y: 0.0, w: 1500.0, h: 900.0 };
-        let placed = place_image(bounds, 1920.0, 1080.0);
-        assert!(!placed.nearest);
-        assert!((placed.rect.w - 1500.0).abs() < 0.1);
+    fn one_to_one_shrinks_when_the_frame_is_larger_than_the_window() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 };
+        let placed = place_1to1(bounds, 2880.0, 1206.0, 2.0);
+        assert!(placed.rect.w <= 800.0 + 0.1);
+        assert!(placed.rect.h <= 500.0 + 0.1);
+        assert!((placed.rect.w / placed.rect.h - 2880.0 / 1206.0).abs() < 0.01);
     }
 
     #[test]
@@ -191,29 +227,31 @@ mod tests {
 
     #[test]
     fn encoded_pixels_scale_back_to_the_desktop() {
-        let mapper = PointerMapper {
-            origin_x: 100,
-            origin_y: 50,
-            screen_w: 2000,
-            screen_h: 1000,
-            encoded_w: 1000,
-            encoded_h: 500,
-        };
+        let mapper = PointerMapper::from_full_desktop(100, 50, 2000, 1000, 1000, 500);
         assert_eq!(mapper.to_screen(500, 250), (1100, 550));
     }
 
     #[test]
     fn retina_host_maps_physical_pixels_back_to_points() {
+        let mapper = PointerMapper::from_full_desktop(0, 0, 1440, 900, 2880, 1800);
+        assert_eq!(mapper.to_screen(1440, 900), (720, 450));
+        assert_eq!(mapper.to_screen(2879, 1799), (1439, 899));
+    }
+
+    #[test]
+    fn cover_mapper_accounts_for_side_crop() {
         let mapper = PointerMapper {
             origin_x: 0,
             origin_y: 0,
-            screen_w: 1440,
-            screen_h: 900,
-            encoded_w: 2880,
-            encoded_h: 1800,
+            src_x: 240,
+            src_y: 0,
+            src_w: 2400,
+            src_h: 1206,
+            encoded_w: 2300,
+            encoded_h: 1400,
         };
-        assert_eq!(mapper.to_screen(1440, 900), (720, 450));
-        assert_eq!(mapper.to_screen(2879, 1799), (1439, 899));
+        let (x, y) = mapper.to_screen(0, 0);
+        assert_eq!((x, y), (240, 0));
     }
 
     #[test]

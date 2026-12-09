@@ -6,7 +6,7 @@
 //! coordinates and scan codes derived from the shared HID usages.
 
 use crate::geom::{button_edges, PointerMapper};
-use crate::host::encode::{fit_size, scale_bgra};
+use crate::host::encode::{match_size, scale_bgra_cover};
 use crate::host::{DesktopInfo, FrameSource, InputInject, RawFrame};
 use crate::keys::host_key;
 use crate::proto::{KeyEvent, Pointer, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
@@ -177,12 +177,7 @@ impl FrameSource for WinCapture {
                 self.using_dxgi = false;
             }
         }
-        let (encoded_w, encoded_h) = fit_size(
-            self.info.screen_width,
-            self.info.screen_height,
-            max_width,
-            max_height,
-        );
+        let (encoded_w, encoded_h) = match_size(max_width, max_height);
         self.info.pixel_width = self.info.screen_width;
         self.info.pixel_height = self.info.screen_height;
         self.info.encoded_width = encoded_w;
@@ -192,12 +187,7 @@ impl FrameSource for WinCapture {
     }
 
     fn set_limit(&mut self, max_width: u32, max_height: u32) {
-        let (encoded_w, encoded_h) = fit_size(
-            self.info.pixel_width,
-            self.info.pixel_height,
-            max_width,
-            max_height,
-        );
+        let (encoded_w, encoded_h) = match_size(max_width, max_height);
         self.info.encoded_width = encoded_w;
         self.info.encoded_height = encoded_h;
     }
@@ -301,7 +291,7 @@ impl WinCapture {
             );
         }
         self.last_hash = sample_hash(&bgra);
-        let scaled = scale_bgra(
+        let scaled = scale_bgra_cover(
             &bgra,
             self.info.screen_width,
             self.info.screen_height,
@@ -802,14 +792,7 @@ pub struct WinInput {
 impl WinInput {
     pub fn new() -> Self {
         Self {
-            geo: PointerMapper {
-                origin_x: 0,
-                origin_y: 0,
-                screen_w: 1,
-                screen_h: 1,
-                encoded_w: 1,
-                encoded_h: 1,
-            },
+            geo: PointerMapper::from_full_desktop(0, 0, 1, 1, 1, 1),
             buttons: 0,
             keys_down: Vec::new(),
         }
@@ -991,14 +974,14 @@ mod tests {
                 GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
             )
         };
-        inject.geo = PointerMapper {
+        inject.geo = PointerMapper::from_full_desktop(
             origin_x,
             origin_y,
             screen_w,
             screen_h,
-            encoded_w: screen_w,
-            encoded_h: screen_h,
-        };
+            screen_w,
+            screen_h,
+        );
         inject.pointer(&Pointer {
             x: point.x - origin_x,
             y: point.y - origin_y,

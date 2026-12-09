@@ -7,8 +7,9 @@ use reach::proto::{KeyEvent, Pointer, StreamSettings, BTN_LEFT, BTN_MIDDLE, BTN_
 use reach::quality::StreamQuality;
 use reach::service::{AppLaunch, Command, UiEvent};
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Modal,
-    RichText, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId,
+    self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin,
+    Modal, RichText, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
+    ViewportCommand, ViewportId,
 };
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,8 @@ pub struct ReachApp {
     quality: StreamQuality,
     sent_stream: Option<StreamSettings>,
     want_nearest: bool,
+    fullscreen: bool,
+    enter_fullscreen: bool,
 }
 
 impl ReachApp {
@@ -91,9 +94,35 @@ impl ReachApp {
             fps: 0.0,
             kbps: 0.0,
             stop_sent: false,
-            quality: StreamQuality::Balanced,
+            quality: StreamQuality::Match,
             sent_stream: None,
-            want_nearest: false,
+            want_nearest: true,
+            fullscreen: false,
+            enter_fullscreen: false,
+        }
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+        // Also clear window chrome so the remote surface can use the real
+        // display edges on macOS, not a decorated "fullscreen" gap.
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(!on));
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.set_fullscreen(ctx, !self.fullscreen);
+    }
+
+    fn sync_fullscreen_from_viewport(&mut self, ctx: &egui::Context) {
+        if let Some(os_fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
+            if os_fullscreen != self.fullscreen {
+                self.fullscreen = os_fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(!os_fullscreen));
+            }
         }
     }
 
@@ -168,6 +197,10 @@ impl ReachApp {
                     self.stats_at = Instant::now();
                     self.frames_seen = 0;
                     self.bytes_seen = 0;
+                    // Home-screen layout underestimates the viewer surface.
+                    // Force Match to re-request against the real viewer surface.
+                    self.sent_stream = None;
+                    self.enter_fullscreen = true;
                 }
                 UiEvent::SessionEnded { reason } => {
                     self.mode = Mode::Home;
@@ -212,11 +245,7 @@ impl ReachApp {
             [frame.width as usize, frame.height as usize],
             &frame.rgba,
         );
-        let options = if self.want_nearest {
-            TextureOptions::NEAREST
-        } else {
-            TextureOptions::LINEAR
-        };
+        let options = TextureOptions::NEAREST;
         if let Some(texture) = &mut self.texture {
             texture.set(image, options);
         } else {
@@ -309,6 +338,7 @@ impl eframe::App for ReachApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_style(ctx);
         self.pump();
+        self.sync_fullscreen_from_viewport(ctx);
         let viewing_name = match &self.mode {
             Mode::Viewing { name } => Some(name.clone()),
             _ => None,
@@ -321,38 +351,77 @@ impl eframe::App for ReachApp {
         let indicator_name = sharing_name.clone();
         let bar_stop = matches!(self.mode, Mode::Sharing { .. });
         let bar_disconnect = matches!(self.mode, Mode::Viewing { .. } | Mode::Connecting);
+        if !viewing {
+            self.enter_fullscreen = false;
+            self.set_fullscreen(ctx, false);
+        } else if self.enter_fullscreen {
+            self.enter_fullscreen = false;
+            self.set_fullscreen(ctx, true);
+        }
+        let toggle_fullscreen = ctx.input(|input| {
+            input.key_pressed(Key::F11)
+                || (input.modifiers.mac_cmd && input.modifiers.ctrl && input.key_pressed(Key::F))
+        });
+        let escape_fullscreen =
+            self.fullscreen && ctx.input(|input| input.key_pressed(Key::Escape));
+        if toggle_fullscreen {
+            self.toggle_fullscreen(ctx);
+        } else if escape_fullscreen {
+            self.set_fullscreen(ctx, false);
+        }
         if viewing {
             self.take_frame(ctx);
             self.capture_keys(ctx);
         }
-        let bar = Frame::new()
-            .fill(colors().card)
-            .inner_margin(Margin::symmetric(20, 12))
-            .stroke(Stroke::new(1.0_f32, colors().line));
-        egui::TopBottomPanel::top("status").frame(bar).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Reach").strong().size(18.0).color(colors().ink));
-                let status = viewing_name
-                    .as_ref()
-                    .map(|name| format!("Viewing {name}"))
-                    .unwrap_or_else(|| self.status.clone());
-                ui.label(RichText::new(status).color(colors().muted));
-                if viewing {
-                    ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(colors().muted));
-                    ui.label(RichText::new(format!("{:.0} kbps", self.kbps)).color(colors().muted));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if bar_stop && danger_button(ui, "Stop").clicked() {
-                        self.request_stop();
-                    } else if bar_disconnect && quiet_button(ui, "Disconnect").clicked() {
-                        self.request_stop();
-                    }
+        let hide_chrome = viewing && self.fullscreen;
+        if !hide_chrome {
+            let bar = Frame::new()
+                .fill(colors().card)
+                .inner_margin(Margin::symmetric(20, 12))
+                .stroke(Stroke::new(1.0_f32, colors().line));
+            egui::TopBottomPanel::top("status").frame(bar).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Reach").strong().size(18.0).color(colors().ink));
+                    let status = viewing_name
+                        .as_ref()
+                        .map(|name| format!("Viewing {name}"))
+                        .unwrap_or_else(|| self.status.clone());
+                    ui.label(RichText::new(status).color(colors().muted));
                     if viewing {
-                        self.quality_combo(ui);
+                        if self.remote_w > 0 && self.remote_h > 0 {
+                            ui.label(
+                                RichText::new(format!("{}×{}", self.remote_w, self.remote_h))
+                                    .color(colors().muted),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0} fps", self.fps)).color(colors().muted),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0} kbps", self.kbps)).color(colors().muted),
+                        );
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if bar_stop && danger_button(ui, "Stop").clicked() {
+                            self.request_stop();
+                        } else if bar_disconnect && quiet_button(ui, "Disconnect").clicked() {
+                            self.request_stop();
+                        }
+                        if viewing {
+                            let label = if self.fullscreen {
+                                "Exit Full Screen"
+                            } else {
+                                "Full Screen"
+                            };
+                            if quiet_button(ui, label).clicked() {
+                                self.toggle_fullscreen(ui.ctx());
+                            }
+                            self.quality_combo(ui);
+                        }
+                    });
                 });
             });
-        });
+        }
         let canvas = if viewing { colors().stage } else { colors().bg };
         let pad = if viewing { 0 } else { 20 };
         egui::CentralPanel::default()
@@ -491,7 +560,7 @@ impl ReachApp {
         section_label(ui, "Stream");
         card(ui, |ui| {
             ui.label(
-                RichText::new("Quality applies to the next connection and to a session already open. Retina asks for this display's physical pixels.")
+                RichText::new("Quality applies to the next connection and to a session already open. Match window makes the host encode to this window’s size so it fills edge to edge.")
                     .small()
                     .color(colors().muted),
             );
@@ -711,9 +780,15 @@ impl ReachApp {
             });
     }
 
-    fn surface_pixels(ctx: &egui::Context) -> (u32, u32) {
+    fn surface_pixels(&self, ctx: &egui::Context) -> (u32, u32) {
         let ppp = ctx.pixels_per_point().max(1.0);
-        let rect = ctx.available_rect();
+        // Prefer the live viewer surface. Full screen uses the display; a normal
+        // session uses the window so the host can cover-scale into it exactly.
+        let rect = if self.fullscreen {
+            ctx.input(|input| input.screen_rect())
+        } else {
+            ctx.input(|input| input.viewport().inner_rect.unwrap_or_else(|| input.screen_rect()))
+        };
         let width = (rect.width() * ppp).round();
         let height = (rect.height() * ppp).round();
         (
@@ -723,16 +798,16 @@ impl ReachApp {
     }
 
     fn push_stream(&mut self, ctx: &egui::Context, force: bool) {
-        let (width, height) = Self::surface_pixels(ctx);
+        let (width, height) = self.surface_pixels(ctx);
         let settings = self.quality.settings(width, height);
         if !force {
             if let Some(sent) = self.sent_stream {
                 if sent == settings {
                     return;
                 }
-                // Retina tracks the window. Ignore small resizes so a drag does
+                // Match tracks the window. Ignore small resizes so a drag does
                 // not restart capture on every pixel.
-                if self.quality == StreamQuality::Retina
+                if self.quality == StreamQuality::Match
                     && sent.max_width.abs_diff(settings.max_width) < 64
                     && sent.max_height.abs_diff(settings.max_height) < 64
                 {
@@ -761,26 +836,28 @@ impl ReachApp {
     }
 
     fn paint_remote(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let bounds = ui.available_rect_before_wrap();
-        let ppp = ctx.pixels_per_point().max(1.0);
+        // Match-window streams are encoded to this surface, so draw edge to edge.
+        let bounds = if self.fullscreen {
+            let screen = ctx.input(|input| input.screen_rect());
+            egui::Rect::from_min_size(screen.min, screen.size())
+        } else {
+            ui.available_rect_before_wrap()
+        };
+        let area = Rect {
+            x: bounds.left(),
+            y: bounds.top(),
+            w: bounds.width(),
+            h: bounds.height(),
+        };
         let dest = if self.remote_w > 0 && self.remote_h > 0 {
-            let placed = place_image(
-                Rect {
-                    x: bounds.left() * ppp,
-                    y: bounds.top() * ppp,
-                    w: bounds.width() * ppp,
-                    h: bounds.height() * ppp,
-                },
-                self.remote_w as f32,
-                self.remote_h as f32,
-            );
+            let placed = place_image(area, self.remote_w as f32, self.remote_h as f32);
             self.want_nearest = placed.nearest;
             egui::Rect::from_min_size(
-                egui::pos2(placed.rect.x / ppp, placed.rect.y / ppp),
-                egui::vec2(placed.rect.w / ppp, placed.rect.h / ppp),
+                egui::pos2(placed.rect.x, placed.rect.y),
+                egui::vec2(placed.rect.w, placed.rect.h),
             )
         } else {
-            self.want_nearest = false;
+            self.want_nearest = true;
             bounds
         };
         if let Some(texture) = &self.texture {

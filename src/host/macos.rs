@@ -4,7 +4,7 @@
 //! must be granted to the signed binary; see the README.
 
 use crate::geom::{button_edges, PointerMapper};
-use crate::host::encode::{fit_size, scale_bgra};
+use crate::host::encode::{match_size, scale_bgra_cover};
 use crate::host::{DesktopInfo, FrameSource, InputInject, RawFrame};
 use crate::keys::host_key;
 use crate::proto::{KeyEvent, Pointer, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
@@ -91,7 +91,7 @@ impl FrameSource for MacCapture {
         let point_h = frame.size.height.round().max(1.0) as u32;
         let pixel_w = display.width().max(1);
         let pixel_h = display.height().max(1);
-        let (encoded_w, encoded_h) = fit_size(pixel_w, pixel_h, max_width, max_height);
+        let (encoded_w, encoded_h) = match_size(max_width, max_height);
         self.display_id = display.display_id();
         self.pixel_w = pixel_w;
         self.pixel_h = pixel_h;
@@ -115,7 +115,7 @@ impl FrameSource for MacCapture {
         if !self.opened {
             return;
         }
-        let (encoded_w, encoded_h) = fit_size(self.pixel_w, self.pixel_h, max_width, max_height);
+        let (encoded_w, encoded_h) = match_size(max_width, max_height);
         if encoded_w == self.info.encoded_width
             && encoded_h == self.info.encoded_height
             && self.worker.is_some()
@@ -223,7 +223,7 @@ impl SCStreamOutputTrait for FrameHandler {
             return;
         };
         let packed = pack_bgra(bytes, width, height, stride);
-        let bgra = match scale_bgra(&packed, width, height, self.encoded_w, self.encoded_h) {
+        let bgra = match scale_bgra_cover(&packed, width, height, self.encoded_w, self.encoded_h) {
             Ok(bgra) => bgra,
             Err(_) => return,
         };
@@ -261,14 +261,7 @@ pub struct MacInput {
 impl MacInput {
     pub fn new() -> Self {
         Self {
-            geo: PointerMapper {
-                origin_x: 0,
-                origin_y: 0,
-                screen_w: 1,
-                screen_h: 1,
-                encoded_w: 1,
-                encoded_h: 1,
-            },
+            geo: PointerMapper::from_full_desktop(0, 0, 1, 1, 1, 1),
             buttons: 0,
             keys_down: Vec::new(),
         }

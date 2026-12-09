@@ -2,7 +2,9 @@
 //! Control writes are preferred over video, and video keeps only the latest frame.
 
 use crate::geom::PointerMapper;
-use crate::host::{encode_jpeg, fit_size, DesktopInfo, FrameSource, InputInject};
+use crate::host::{
+    cover_source_rect, encode_jpeg, match_size, DesktopInfo, FrameSource, InputInject,
+};
 use crate::identity::{Identity, TrustDecision};
 use crate::proto::{
     read_message, write_message, Accept, DesktopReady, Goodbye, Heartbeat, Hello, Message,
@@ -273,17 +275,16 @@ async fn ask_user(
 
 fn apply_stream(inject: &mut Box<dyn InputInject>, info: DesktopInfo, settings: StreamSettings) -> StreamSettings {
     let settings = settings.clamped();
-    let (encoded_w, encoded_h) = fit_size(
-        info.pixel_width,
-        info.pixel_height,
-        settings.max_width,
-        settings.max_height,
-    );
+    let (encoded_w, encoded_h) = match_size(settings.max_width, settings.max_height);
+    let (src_x, src_y, src_w, src_h) =
+        cover_source_rect(info.pixel_width, info.pixel_height, encoded_w, encoded_h);
     inject.set_geometry(PointerMapper {
         origin_x: info.origin_x,
         origin_y: info.origin_y,
-        screen_w: info.screen_width,
-        screen_h: info.screen_height,
+        src_x,
+        src_y,
+        src_w,
+        src_h,
         encoded_w,
         encoded_h,
     });
